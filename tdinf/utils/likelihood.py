@@ -648,11 +648,12 @@ class LnLikelihoodManager(LogisticParameterManager):
         self.waveform_manager = WaveformManager(self.ifos, *args, **kwargs)
         self.log_prior = LnPriorManager(*args, **kwargs)
         
-        # Express inverse covariance matrix using Gohberg-Semencul theorem
-        # Precompute the necessary quantities here for efficiency
-        self.Tinv_first_col_dict = {}
+        # Precompute Gohberg-Semencul formula quantities for each IFO.
+        # Paid once at init (O(N^2) Levinson); each likelihood call then uses
+        # four O(N log N) matmul_toeplitz calls instead of a fresh solve_toeplitz.
+        self.gs_cache_dict = {}
         for ifo in self.ifos:
-            self.Tinv_first_col_dict[ifo] = gohberg_semencul_prep(self.rho_dict[ifo])
+            self.gs_cache_dict[ifo] = gohberg_semencul_prep(self.rho_dict[ifo])
         super().__init__(*args, **kwargs)
 
     def _make_autocorrolation_dict(self):
@@ -755,7 +756,7 @@ class LnLikelihoodManager(LogisticParameterManager):
                 return -np.inf
 
             # "Over whiten" residuals
-            rwt = gohberg_semencul_multiply(self.Tinv_first_col_dict[ifo], r)
+            rwt = gohberg_semencul_multiply(self.gs_cache_dict[ifo], r)
 
             # Compute log likelihood for ifo
             ln_posterior -= 0.5 * np.dot(r, rwt)
@@ -847,10 +848,10 @@ class LnLikelihoodManager(LogisticParameterManager):
             
                 sig = projected_wf_dict[ifo]
                 data = self.data_dict[ifo]
-                rho = self.rho_dict[ifo]
-                
-                opt_snrs.append(calc_opt_SNR(sig, rho))
-                mf_snrs.append(calc_mf_SNR(data, sig, rho))
+                gs_cache = self.gs_cache_dict[ifo]
+
+                opt_snrs.append(calc_opt_SNR_gs(sig, gs_cache))
+                mf_snrs.append(calc_mf_SNR_gs(data, sig, gs_cache))
                 
             # add to arrays 
             per_detector_opt_snrs[:,i] = opt_snrs

@@ -131,14 +131,106 @@ def inner_product(x, y, rho):
     """
     return x @ sl.solve_toeplitz(rho, y)
 
-def inner_product_gs(x, y, T_inv_first_col):
-    """
-    Compute the noise-weighted inner product using Gohberg-Semencul formula.
+"""
+Gohberg-Semencul (GS) formula for fast symmetric Toeplitz inverse-multiply.
 
-    This function computes the inner product ⟨x, y⟩ = xᵀ C⁻¹ y using the
-    Gohberg-Semencul formula for efficient multiplication by the inverse of a
-    symmetric Toeplitz matrix. The input `T_inv_first_col` is the first column
-    of C⁻¹, which can be computed using Levinson-Durbin algorithm.
+T^{-1} b = (1/x0)(L1 @ L1^T - L2 @ L2^T) @ b   (Heinig & Rost, 1984)
+  where x = T^{-1} e0 (first column of T^{-1}), x0 = x[0],
+  L1 = lower-triangular Toeplitz with first col x,
+  L2 = lower-triangular Toeplitz with first col [0, x_{N-1}, ..., x_1].
+
+Precompute once per noise ACF via gohberg_semencul_prep, then call
+gohberg_semencul_multiply on every likelihood evaluation.  Replaces an
+O(N^2) solve_toeplitz with four O(N log N) matmul_toeplitz calls.
+
+Numerical caveat: error amplification is O(kappa(T)^2 * eps) vs
+O(kappa(T) * eps) for direct solve.  For strongly coloured noise
+(kappa > 1e9) consider verifying accuracy against solve_toeplitz.
+"""
+
+GSCache = namedtuple('GSCache', ['Tinv_first_col', 'x0', 'r_L1', 'c_L2', 'zeros_N'])
+
+def gohberg_semencul_prep(t_col):
+    """
+    Precompute all Gohberg-Semencul quantities for a symmetric Toeplitz matrix.
+
+    Solves T x = e0 (Levinson-Durbin, O(N^2)) once and caches the derived
+    arrays needed by gohberg_semencul_multiply so they are not re-allocated
+    on every call.
+
+    Parameters
+    ----------
+    t_col : ndarray
+        First column of the symmetric positive-definite Toeplitz matrix T
+        (i.e., the noise autocorrelation function).
+
+    Returns
+    -------
+    GSCache
+        Named tuple with fields: Tinv_first_col, x0, r_L1, c_L2, zeros_N.
+
+    Raises
+    ------
+    ValueError
+        If x0 = (T^{-1})[0,0] <= 0.  For a positive-definite T, x0 is always
+        strictly positive; a non-positive x0 indicates a corrupted ACF.
+        Note: scipy.linalg.solve_toeplitz independently raises LinAlgError for
+        singular inputs ("Singular principal minor").  The x0 check catches
+        the additional case of a non-singular but non-positive-definite T where
+        scipy would otherwise return silently incorrect results.
+    """
+    N = len(t_col)
+    e0 = np.zeros(N)
+    e0[0] = 1.0
+    x = sl.solve_toeplitz(t_col, e0)
+    x0 = x[0]
+    if x0 <= 0:
+        raise ValueError(
+            f"gohberg_semencul_prep: x0 = {x0:.3e} <= 0. "
+            "The noise covariance Toeplitz matrix is not positive-definite; "
+            "check the ACF/PSD for zero or negative power."
+        )
+    r_L1   = np.concatenate(([x0], np.zeros(N - 1)))
+    c_L2   = np.concatenate(([0.0], x[1:][::-1]))
+    zeros_N = np.zeros(N)
+    return GSCache(Tinv_first_col=x, x0=x0, r_L1=r_L1, c_L2=c_L2, zeros_N=zeros_N)
+
+def gohberg_semencul_multiply(gs_cache, b):
+    """
+    Compute T^{-1} b using precomputed Gohberg-Semencul quantities.
+
+    Uses the formula T^{-1} b = (1/x0)(L1 @ L1^T - L2 @ L2^T) @ b via four
+    O(N log N) matmul_toeplitz calls.  The transpose trick uses the identity
+    that matmul_toeplitz((c, r), v)^T = matmul_toeplitz((r, c), v).
+
+    Parameters
+    ----------
+    gs_cache : GSCache
+        Precomputed quantities from gohberg_semencul_prep above.
+    b : ndarray
+        Vector to multiply; must have the same length as gs_cache.Tinv_first_col.
+
+    Returns
+    -------
+    ndarray
+        The product T^{-1} b.
+    """
+    c_L1   = gs_cache.Tinv_first_col  # first col of L1 (lower-triangular Toeplitz)
+    r_L1   = gs_cache.r_L1            # first row of L1: [x0, 0, ..., 0]
+    c_L2   = gs_cache.c_L2            # first col of L2: [0, x_{N-1}, ..., x_1]
+    zeros  = gs_cache.zeros_N         # shared zero vector (first row of L2 and first col of L2^T)
+
+    inner_1 = sl.matmul_toeplitz((r_L1, c_L1), b)         # L1^T @ b
+    term_1  = sl.matmul_toeplitz((c_L1, r_L1), inner_1)   # L1 @ (L1^T @ b)
+    inner_2 = sl.matmul_toeplitz((zeros, c_L2), b)         # L2^T @ b
+    term_2  = sl.matmul_toeplitz((c_L2, zeros), inner_2)   # L2 @ (L2^T @ b)
+
+    return (1.0 / gs_cache.x0) * (term_1 - term_2)
+
+def inner_product_gs(x, y, gs_cache):
+    """
+    Compute the noise-weighted inner product ⟨x, y⟩ = xᵀ T^{-1} y using the
+    precomputed Gohberg-Semencul cache.
 
     Parameters
     ----------
@@ -146,77 +238,53 @@ def inner_product_gs(x, y, T_inv_first_col):
         First input vector.
     y : array_like
         Second input vector.
-    T_inv_first_col : array_like
-        The first column of the inverse symmetric Toeplitz matrix C⁻¹.
+    gs_cache : GSCache
+        Precomputed quantities from gohberg_semencul_prep.
 
     Returns
     -------
     float
         The noise-weighted inner product ⟨x, y⟩.
     """
-    return x @ gohberg_semencul_multiply(T_inv_first_col, y)
+    return x @ gohberg_semencul_multiply(gs_cache, y)
 
-def gohberg_semencul_prep(t_col):
+def calc_mf_SNR_gs(d, s, gs_cache):
     """
-    Preparation to calculate using Gohberg-Semencul formula.
-    Computes the first column of T^{-1} given the first column of T,
-    assuming T is a symmetric Toeplitz matrix.
+    Matched-filter SNR using precomputed Gohberg-Semencul cache.
 
-    Parameters:
-    t_col : ndarray
-        The first column of the symmetric Toeplitz matrix T.
-    Returns:
-    x : ndarray
-        The first column of the inverse Toeplitz matrix T^{-1}.
+    Parameters
+    ----------
+    d : array_like
+        Observed data.
+    s : array_like
+        Template signal.
+    gs_cache : GSCache
+        Precomputed quantities from gohberg_semencul_prep.
+
+    Returns
+    -------
+    float
+        The matched-filter SNR.
     """
-    e0 = np.zeros(len(t_col))
-    e0[0] = 1.0
-    x = sl.solve_toeplitz((t_col, t_col), e0)
-    return x
+    return inner_product_gs(s, d, gs_cache) / calc_opt_SNR_gs(s, gs_cache)
 
-def gohberg_semencul_multiply(Tinv_first_col, b):
+def calc_opt_SNR_gs(s, gs_cache):
     """
-    Calculate the product T^{-1} b using the Gohberg-Semencul formula.
+    Optimal SNR using precomputed Gohberg-Semencul cache.
 
-    Parameters:
-    Tinv_first_col : ndarray
-        The first column of the inverse symmetric Toeplitz matrix T^{-1}.
-        Can be computed using Levinson-Durbin algorithm.
-        See gohberg_semencul_prep below.
-    b : ndarray
-        The vector to be multiplied by T^{-1}.
+    Parameters
+    ----------
+    s : array_like
+        Template signal.
+    gs_cache : GSCache
+        Precomputed quantities from gohberg_semencul_prep.
+
+    Returns
+    -------
+    float
+        The optimal SNR.
     """
-    N = len(Tinv_first_col)
-    x0 = Tinv_first_col[0]
-
-    c_L1 = Tinv_first_col
-    r_L1 = np.zeros(N)
-    r_L1[0] = Tinv_first_col[0]  # First row is [x0, 0, ..., 0]
-
-    # L2 is Lower Toeplitz defined by reversed shift of x
-    # Column is [0, x_{N-1}, x_{N-2}, ..., x_1]
-    c_L2 = np.concatenate(([0], Tinv_first_col[1:][::-1]))
-    r_L2 = np.zeros(N)  # First row is all zeros
-
-    # 3. Compute Matrix-Vector Products using matmul_toeplitz
-    # Note: matmul_toeplitz((c, r), v) computes T(c,r) @ v
-    # To compute transpose T(c,r).T @ v, we simply swap inputs: T(r,c) @ v
-
-    # Term 1: L1 @ (L1.T @ b)
-    # Inner: L1.T @ b -> use (r_L1, c_L1)
-    inner_1 = sl.matmul_toeplitz((r_L1, c_L1), b)
-    # Outer: L1 @ inner -> use (c_L1, r_L1)
-    term_1 = sl.matmul_toeplitz((c_L1, r_L1), inner_1)
-
-    # Term 2: L2 @ (L2.T @ b)
-    # Inner: L2.T @ b -> use (r_L2, c_L2)
-    inner_2 = sl.matmul_toeplitz((r_L2, c_L2), b)
-    # Outer: L2 @ inner -> use (c_L2, r_L2)
-    term_2 = sl.matmul_toeplitz((c_L2, r_L2), inner_2)
-
-    # 4. Combine
-    return (1.0 / x0) * (term_1 - term_2)
-
+    return np.sqrt(inner_product_gs(s, s, gs_cache))
 
 def calc_mf_SNR(d, s, rho):
     """
