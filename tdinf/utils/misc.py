@@ -190,7 +190,6 @@ def gohberg_semencul_multiply(Tinv_first_col, b):
     x0 = Tinv_first_col[0]
 
     c_L1 = Tinv_first_col
-    # c_L1[0] = 1
     r_L1 = np.zeros(N)
     r_L1[0] = Tinv_first_col[0]  # First row is [x0, 0, ..., 0]
 

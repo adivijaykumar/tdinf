@@ -1,6 +1,5 @@
 import numpy as np
 import h5py
-from scipy.linalg import solve_toeplitz
 import lal
 import lalsimulation as lalsim
 import sys
@@ -756,7 +755,6 @@ class LnLikelihoodManager(LogisticParameterManager):
                 return -np.inf
 
             # "Over whiten" residuals
-            # rwt = solve_toeplitz(self.rho_dict[ifo], r)
             rwt = gohberg_semencul_multiply(self.Tinv_first_col_dict[ifo], r)
 
             # Compute log likelihood for ifo
