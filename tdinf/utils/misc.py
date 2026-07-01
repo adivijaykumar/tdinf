@@ -148,7 +148,7 @@ O(kappa(T) * eps) for direct solve.  For strongly coloured noise
 (kappa > 1e9) consider verifying accuracy against solve_toeplitz.
 """
 
-GSCache = namedtuple('GSCache', ['Tinv_first_col', 'x0', 'r_L1', 'c_L2', 'zeros_N'])
+GSCache = namedtuple('GSCache', ['Tinv_first_col', 'x0', 'r_L1', 'c_L2', 'zeros_N', 'rho'])
 
 def gohberg_semencul_prep(t_col):
     """
@@ -193,7 +193,7 @@ def gohberg_semencul_prep(t_col):
     r_L1   = np.concatenate(([x0], np.zeros(N - 1)))
     c_L2   = np.concatenate(([0.0], x[1:][::-1]))
     zeros_N = np.zeros(N)
-    return GSCache(Tinv_first_col=x, x0=x0, r_L1=r_L1, c_L2=c_L2, zeros_N=zeros_N)
+    return GSCache(Tinv_first_col=x, x0=x0, r_L1=r_L1, c_L2=c_L2, zeros_N=zeros_N, rho=t_col)
 
 def gohberg_semencul_multiply(gs_cache, b):
     """
